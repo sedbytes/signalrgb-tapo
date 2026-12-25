@@ -25,6 +25,8 @@ Any device registered in tapo-rest will be auto-discovered — including models 
 
 This plugin does **not** talk to your Tapo devices directly. It uses [tapo-rest](https://github.com/ClementNerma/tapo-rest) as a local REST bridge.
 
+> **Use tapo-rest v0.4.7 or earlier.** tapo-rest v0.5.0 removed the `POST /login` password sessions in favor of API keys, and this plugin logs in through `/login`, so it doesn't work with v0.5.0 or later. For a version that needs no bridge at all, see [v4 on `master`](https://github.com/sedbytes/signalrgb-tapo).
+
 Follow the tapo-rest setup guide to:
 - Register your Tapo account credentials
 - Add your devices by name (e.g. `desk-light`)
