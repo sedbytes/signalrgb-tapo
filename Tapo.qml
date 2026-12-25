@@ -57,7 +57,7 @@ Item {
 						spacing: 6
 						Text { text: "⚡"; font.pixelSize: 13; color: "#00b4d8" }
 						Text {
-							text: "Tapo Lights (direct, KLAP)"
+							text: "Tapo Lights (found automatically, direct KLAP)"
 							color: theme.primarytextcolor
 							font.family: "Poppins"; font.bold: true; font.pixelSize: 13
 						}
@@ -70,15 +70,16 @@ Item {
 							font.pixelSize: 10; font.letterSpacing: 1; width: 70; height: 28
 							verticalAlignment: Text.AlignVCenter
 						}
+						// Same widths as the password row below: field, Apply under Log in, Scan under Forget.
 						Rectangle {
-							width: 252; height: 28; radius: 4; color: "#252525"
+							width: 180; height: 28; radius: 4; color: "#252525"
 							border.color: ipsField.activeFocus ? "#00b4d8" : "#383838"; border.width: 1
 							TextField {
 								id: ipsField
 								anchors.fill: parent; leftPadding: 10
 								text: String(setting("ipsText", ""))
 								// Empty once there is text: this style floats the placeholder above the field.
-								placeholderText: text.length > 0 ? "" : "192.168.1.50, 192.168.1.51"
+								placeholderText: text.length > 0 ? "" : "Optional: Scan finds them"
 								color: theme.primarytextcolor
 								font.family: "Poppins"; font.pixelSize: 12; background: Item {}
 							}
@@ -94,6 +95,20 @@ Item {
 								id: ipsMouse; anchors.fill: parent
 								hoverEnabled: true; cursorShape: Qt.PointingHandCursor
 								onClicked: discovery.setDevices(ipsField.text)
+							}
+						}
+						Rectangle {
+							width: 72; height: 28; radius: 4
+							color: scanMouse.containsMouse ? "#3a3a3a" : "#2a2a2a"
+							border.color: "#383838"; border.width: 1
+							Text {
+								anchors.centerIn: parent; text: "Scan"
+								color: theme.primarytextcolor; font.family: "Poppins"; font.pixelSize: 11
+							}
+							MouseArea {
+								id: scanMouse; anchors.fill: parent
+								hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+								onClicked: discovery.scanNow()
 							}
 						}
 					}

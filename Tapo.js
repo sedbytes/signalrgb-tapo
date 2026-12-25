@@ -1,11 +1,15 @@
 // =============================================================================
-// Tapo — SignalRGB Plugin  v4.0.0
+// Tapo — SignalRGB Plugin  v4.1.0
 // Controls Tapo lights directly on your LAN over KLAP: no tapo-rest, no cloud.
 // Supports L5xx/L6xx bulbs, L9xx strips and P1xx plugs (on/off).
 // Lights must speak KLAP: in the Tapo app, Me > Third-Party Services >
 // Third-Party Compatibility on (otherwise newer firmware uses TPAP).
-// Transport: XMLHttpRequest
+// Transport: XMLHttpRequest, plus a UDP broadcast to find the lights
 // =============================================================================
+
+// The default import: `import { udp } from ...` stops the plugin loading
+// (SignalRGB 2.5.86).
+import udp from "@SignalRGB/udp";
 
 // Controllable parameter globals — declared as var so the SignalRGB runtime
 // can overwrite them; defaults are used until the first Render() injection.
@@ -32,6 +36,18 @@ const REQUEST_TIMEOUT_MS = 5000;
 const LOCKED_RETRY_MS    = 5 * 60 * 1000;   // a light locked after failed logins
 const TPAP_RETRY_MS      = 60 * 1000;       // waiting for Third-Party Compatibility
 
+// Finding lights: Tapo's UDP discovery (as python-kasa). This query, broadcast
+// to port 20002, gets a reply from every Tapo device on the network with its
+// IP, model, MAC and protocol. Its rsa_key can be anything for those fields.
+const DISCOVERY_PORT   = 20002;
+const DISCOVERY_QUERY  = [2,0,0,1,0,26,17,0,18,52,86,120,97,198,114,49,123,34,112,97,114,97,109,115,34,58,123,34,114,115,97,95,107,101,121,34,58,34,120,34,125,125];
+const SCAN_INTERVAL_MS = 60 * 1000;       // scan this often, and on Scan
+const SCAN_SENDS       = 3;               // broadcasts per scan (UDP can drop one)
+const SCAN_SEND_GAP_MS = 1000;
+const SCAN_LISTEN_MS   = 3000;            // a scan's results are in after this
+const SCAN_FORGET_MS   = 5 * 60 * 1000;   // a scanned light not seen this long is dropped
+const SCAN_TYPES       = /^SMART\.(TAPOBULB|TAPOPLUG)$/;   // bulbs, strips, plugs; not cameras or hubs
+
 const SETTINGS = "tapoDirect";              // SignalRGB settings group
 const TERMINAL_UUID = makeTerminalUuid();
 
@@ -39,7 +55,7 @@ const TERMINAL_UUID = makeTerminalUuid();
 
 export function Name()      { return "Tapo"; }
 export function Publisher() { return "SignalRGB Community"; }
-export function Version()   { return "4.0.0"; }
+export function Version()   { return "4.1.0"; }
 export function Type()      { return "network"; }
 
 export function SubdeviceController() { return true; }
@@ -73,9 +89,16 @@ export function DiscoveryService() {
     const disc = this;
     this.IconUrl = "https://i.ibb.co/0ytq0n9Q/tapo.jpg";
 
-    let ips      = [];     // light IPs from the panel
+    let ips      = [];     // light IPs typed into the panel
     let authHash = null;   // KLAP auth hash, SHA256(SHA1(email) + SHA1(password))
     let gen      = 0;      // bumped on every config change; stale answers are ignored
+
+    // Lights found by scanning: IP → { mac, model, lastSeen }
+    const found = new Map();
+    let scanner    = null;   // UDP socket; null when SignalRGB has none
+    let scan       = null;   // { startedAt, sent } while a scan runs
+    let nextScanAt = 0;
+    let scanLine   = null;   // the panel's scan status line (kept across refreshes)
 
     // Per IP: { session, gen, state, retryAt, backoff }
     const probes = new Map();
@@ -132,11 +155,23 @@ export function DiscoveryService() {
 
         publishSettings();
         service.addController(status);
+        startScanner();
         refresh();
     };
 
     // Called periodically by SignalRGB.
     this.Update = function() {
+        if (scanner) {
+            if (!scan && Date.now() >= nextScanAt) startScan();
+            if (scan) {
+                const t = Date.now() - scan.startedAt;
+                if (scan.sent < SCAN_SENDS && t >= scan.sent * SCAN_SEND_GAP_MS) {
+                    scan.sent++;
+                    sendQuery();
+                }
+                if (t >= SCAN_LISTEN_MS) finishScan();
+            }
+        }
         for (const [ip, p] of probes) {
             p.session.tick();
             if (p.state === "retry" && Date.now() >= p.retryAt) probe(ip);
@@ -154,6 +189,13 @@ export function DiscoveryService() {
         if (service.getController(value.id) === undefined) {
             service.addController(new TapoBridge(value));
         }
+    };
+
+    // From QML: look for lights now.
+    this.scanNow = function() {
+        if (!scanner) return;
+        if (!scan) startScan();
+        setScanLine("Scan: looking for Tapo lights…");
     };
 
     // From QML: the light IPs, separated by commas or spaces.
@@ -214,8 +256,110 @@ export function DiscoveryService() {
         probes.clear();
         statusByKey.clear();
         setStatus("login", authHash ? "Login: saved (only its KLAP hash, never the password)." : "Login: not set. Enter your Tapo email and password above.");
-        if (ips.length === 0) setStatus("ips", "No lights yet. Enter their IPs above (comma-separated) and press Apply.");
-        for (const ip of ips) probe(ip);
+        if (scanLine) setStatus("scan", scanLine);
+        const all = allIps();
+        if (all.length === 0) {
+            setStatus("ips", scanner
+                ? "No lights found yet. Scanning; lights on another network need their IP entered above."
+                : "No lights yet. Enter their IPs above (comma-separated) and press Apply.");
+        }
+        for (const ip of all) probe(ip);
+        startScan();
+    }
+
+    // Typed IPs first, then any found by scanning.
+    function allIps() {
+        const all = ips.slice();
+        for (const ip of found.keys()) if (!all.includes(ip)) all.push(ip);
+        return all;
+    }
+
+    function setScanLine(line) {
+        scanLine = line;
+        setStatus("scan", line);
+    }
+
+    function startScanner() {
+        try {
+            if (typeof udp === "undefined" || !udp || typeof udp.createSocket !== "function") throw new Error("no udp module");
+            scanner = udp.createSocket();
+            scanner.on("message", onScanReply);
+            scanner.on("error", (e) => service.log("[Tapo] scan socket error: " + JSON.stringify(e)));
+            scanner.bind(0);
+        } catch (e) {
+            scanner = null;
+            setScanLine("Scan: not available in this SignalRGB version. Enter the lights' IPs above.");
+        }
+    }
+
+    function startScan() {
+        if (!scanner || scan) return;
+        scan = { startedAt: Date.now(), sent: 0 };
+        nextScanAt = Date.now() + SCAN_INTERVAL_MS;
+    }
+
+    function sendQuery() {
+        // An ArrayBuffer goes out as the raw bytes; a Uint8Array would be sent as text.
+        try {
+            scanner.write(new Uint8Array(DISCOVERY_QUERY).buffer, "255.255.255.255", DISCOVERY_PORT);
+        } catch (e) {
+            service.log("[Tapo] scan send failed: " + e);
+        }
+    }
+
+    // A reply: { address, port, buffer: ArrayBuffer, data, ... }. The JSON
+    // starts after a 16-byte header; `data` is the same bytes decoded as text,
+    // which mangles the header, so read `buffer`.
+    function onScanReply(msg) {
+        const r = parseDiscoveryReply(msg);
+        if (!r || !SCAN_TYPES.test(r.type)) return;
+        const ip = r.ip;
+        found.set(ip, { mac: r.mac, model: r.model, lastSeen: Date.now() });
+
+        if (r.mac) {
+            // The same light at another IP (the router gave it a new one):
+            // drop the old address and its device, then add it again here.
+            const id = "tapo/" + r.mac;
+            for (const cont of Array.from(service.controllers)) {
+                if (cont.obj.id === id && cont.obj.ip !== ip) {
+                    service.log("[Tapo] " + cont.obj.name + " moved from " + cont.obj.ip + " to " + ip);
+                    service.removeController(cont);
+                    forgetIp(cont.obj.ip);
+                }
+            }
+            for (const [other, f] of Array.from(found)) {
+                if (other !== ip && f.mac === r.mac) forgetIp(other);
+            }
+        }
+
+        if (!probes.has(ip)) {
+            if (statusByKey.has("ips")) setStatus("ips", null);
+            probe(ip);
+        }
+    }
+
+    // Stops using an address that came from a scan. Typed IPs stay.
+    function forgetIp(ip) {
+        found.delete(ip);
+        if (ips.includes(ip)) return;
+        probes.delete(ip);
+        if (statusByKey.has(ip)) setStatus(ip, null);
+    }
+
+    function finishScan() {
+        scan = null;
+        const now = Date.now();
+        for (const [ip, f] of Array.from(found)) {
+            if (now - f.lastSeen <= SCAN_FORGET_MS) continue;
+            // Gone for a while. A connected device keeps its own connection.
+            const p = probes.get(ip);
+            if (p && p.state === "done") continue;
+            forgetIp(ip);
+        }
+        const list = Array.from(found.keys());
+        setScanLine(list.length
+            ? "Scan: found " + list.length + " Tapo light" + (list.length === 1 ? "" : "s") + " (" + list.join(", ") + ")."
+            : "Scan: no Tapo lights answered. Lights on another network need their IP entered above.");
     }
 
     function retryLater(ip, ms) {
@@ -678,6 +822,30 @@ function responseBytes(xhr) {
 }
 
 // -- Small helpers --------------------------------------------------------------
+
+// A Tapo UDP discovery reply → { ip, mac, model, type }, or null.
+function parseDiscoveryReply(msg) {
+    let bytes = null;
+    try {
+        const buf = msg && msg.buffer;
+        if (buf && typeof buf.byteLength === "number" && buf.byteLength > 16) bytes = new Uint8Array(buf);
+    } catch (e) {
+        bytes = null;
+    }
+    if (!bytes) return null;
+    let json = null;
+    try { json = JSON.parse(utf8Decode(bytes.slice(16))); } catch (e) { return null; }
+    const r = json && json.result;
+    if (!r || typeof r !== "object") return null;
+    const ip = parseIps(String(r.ip || (msg && msg.address) || ""))[0];
+    if (!ip) return null;
+    return {
+        ip:    ip,
+        mac:   typeof r.mac === "string" ? r.mac : "",
+        model: String(r.device_model || ""),
+        type:  String(r.device_type || ""),
+    };
+}
 
 function parseIps(text) {
     const seen = new Set();

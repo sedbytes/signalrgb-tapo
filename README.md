@@ -2,9 +2,9 @@
 
 A community plugin for [SignalRGB](https://signalrgb.com) that syncs TP-Link Tapo smart lights to your canvas lighting in real time.
 
-Since v4 it talks to the lights **directly on your LAN** (Tapo's KLAP protocol): no tapo-rest bridge, no TP-Link cloud, nothing else to install.
+Since v4 it talks to the lights **directly on your LAN** (Tapo's KLAP protocol): no tapo-rest bridge, no TP-Link cloud, nothing else to install. Since v4.1 it also **finds the lights by itself**: log in once and every Tapo light on your network shows up.
 
-![The Tapo panel in SignalRGB: light IPs, login, rendering settings, and a connected L900](docs/panel.png)
+![The Tapo panel in SignalRGB: Scan, light IPs, login, rendering settings, a scan that found the strip, and a connected L900](docs/panel.png)
 
 ---
 
@@ -29,9 +29,11 @@ Models not listed above are treated like plugs (on/off).
 
 Recent Tapo firmware uses a newer protocol (TPAP) that this plugin doesn't speak. In the **Tapo app** go to **Me → Third-Party Services** and turn on **Third-Party Compatibility**; the lights then accept KLAP again. The panel tells you when a light still needs this.
 
-### 2. The lights on your network, with fixed IPs
+### 2. The lights on the same network as the PC
 
-The plugin reaches each light by its IP address, so the PC running SignalRGB must be on the same network as the lights. Give each light a DHCP reservation in your router so its IP doesn't change; your router's list of connected devices shows each light's IP.
+The plugin finds lights with a broadcast on your local network and talks to them there, so the PC running SignalRGB must be on the same network as the lights. If your router gives a light a new IP, the plugin follows it.
+
+Broadcasts don't cross routers: a light on another subnet won't be found, so type its IP into the panel, and give it a DHCP reservation in your router so that IP doesn't change.
 
 ### 3. One Tapo account
 
@@ -59,13 +61,14 @@ All settings are saved persistently and survive plugin reloads.
 
 | Field | Description |
 |---|---|
-| Light IPs | The lights' IP addresses, separated by commas or spaces. **Apply** saves them and connects to each light. |
+| Scan | Looks for lights now. The plugin also scans when it starts and every minute, so you rarely need it. |
+| Light IPs | Optional: lights the scan can't reach, such as ones on another subnet. Separate them with commas or spaces. **Apply** saves them and connects to each. |
 | Email / Password | Your **Tapo app** login. **Log in** saves it and reconnects; each light's status line then says whether it accepted the login. |
 | Forget | Deletes the saved login and disconnects the lights. |
 
 The email and password themselves are never stored. The plugin keeps only the key the lights check, derived from them as `SHA256(SHA1(email) + SHA1(password))`, in SignalRGB's settings. The password field clears as soon as you press Log in. The key isn't your password and doesn't log in to the Tapo app, but anything that has it can control your lights.
 
-A wrong login is caught before the step that counts towards Tapo's lockout, so mistyping it won't lock you out of a light. Under **Status and lights**, the panel shows a line for the login and one for each IP; see [Troubleshooting](#troubleshooting) for what each means.
+A wrong login is caught before the step that counts towards Tapo's lockout, so mistyping it won't lock you out of a light. Under **Status and lights**, the panel shows a line for the login, one for the last scan, and one for each light; see [Troubleshooting](#troubleshooting) for what each means.
 
 ### Rendering (service panel)
 
@@ -107,11 +110,24 @@ SignalRGB canvas
                             or {device_on: false} for black
 ```
 
-The plugin uses SignalRGB's **network device / SubdeviceController** model. The discovery service checks each IP (discover → handshake → `get_device_info`) and registers each light as "Tapo MODEL – nickname". Each device then keeps its own session and sends one `set_device_info` per color change, with at most one request in flight. It reconnects when the light restarts and backs off 1 s → 30 s while a light is unreachable. When SignalRGB closes, color lights go to warm white and the rest turn off.
+The plugin uses SignalRGB's **network device / SubdeviceController** model.
 
-### Notes on SignalRGB's XMLHttpRequest
+**Finding lights.** The discovery service broadcasts Tapo's discovery query (UDP, port 20002; the same one [python-kasa](https://github.com/python-kasa/python-kasa) uses) three times, a second apart, when it starts and every minute. Every Tapo device on the network replies with its IP, model, MAC and protocol. Bulbs, strips and plugs are kept (`SMART.TAPOBULB`, `SMART.TAPOPLUG`); cameras, hubs and the rest are ignored. A light that replies from a new IP is moved there, keeping its device. A scanned light that hasn't replied for 5 minutes is dropped, unless it's connected or typed in.
 
-Measured on SignalRGB 2.5.86, and handled in `KlapSession`:
+**Connecting.** The discovery service then checks each light (discover → handshake → `get_device_info`) and registers each light as "Tapo MODEL – nickname". Each device then keeps its own session and sends one `set_device_info` per color change, with at most one request in flight. It reconnects when the light restarts and backs off 1 s → 30 s while a light is unreachable. When SignalRGB closes, color lights go to warm white and the rest turn off.
+
+### Notes on SignalRGB's networking
+
+Measured on SignalRGB 2.5.86.
+
+UDP, used for scanning:
+
+- Import it as `import udp from "@SignalRGB/udp"`. The braced form `import { udp } from "@SignalRGB/udp"` stops the plugin loading.
+- Without the module (another SignalRGB version), the import would stop the whole plugin loading. On 2.5.86 it's there.
+- `socket.write(data, address, port)` sends an `ArrayBuffer` or a plain number array as bytes; a `Uint8Array` goes out as text. Broadcasting to `255.255.255.255` works without any extra setting.
+- A reply arrives as `message({ address, port, buffer, data, timestamp })`. Read `buffer` (an `ArrayBuffer`); `data` is the same bytes decoded as text, which mangles binary.
+
+XMLHttpRequest, used for everything else (handled in `KlapSession`):
 
 - Binary bodies must be sent as an `ArrayBuffer`. A `Uint8Array` is sent as the text `1,2,3,…`.
 - Read binary replies with `responseType = "arraybuffer"`. `new Uint8Array()` of an empty reply throws, so the length is checked first.
@@ -197,6 +213,8 @@ A light that hasn't had Third-Party Compatibility turned on can't be controlled:
 | `uses TPAP` | Turn on Third-Party Compatibility (see [Prerequisites](#1-third-party-compatibility-on-newer-firmware)). It checks again every minute. |
 | `locked after too many failed logins` | Wait; it tries again every 5 minutes. |
 | `connected` | Working. If the light isn't on your canvas yet, place it in SignalRGB under **Lighting → Layout**. |
+| `Scan: no Tapo lights answered` | Check the lights are powered and on the same network as the PC. Some routers block broadcasts between Wi-Fi and wired devices, or on guest networks; type those lights' IPs in instead. |
+| `Scan: not available in this SignalRGB version` | This SignalRGB has no UDP module for plugins. Type the lights' IPs in. |
 
 If the light feels slow to follow the screen: about 3 updates a second is the most a Tapo light accepts. Lower **Frame Skip** only helps up to that point.
 
@@ -204,7 +222,7 @@ If the light feels slow to follow the screen: about 3 updates a second is the mo
 
 ## Upgrading from v3 (tapo-rest)
 
-v4 no longer uses tapo-rest; you can stop it. In the panel, enter the lights' IPs and your Tapo app login once. The lights get new device IDs, so place them on the layout again.
+v4 no longer uses tapo-rest; you can stop it. In the panel, enter your Tapo app login once; the lights are found by themselves. The lights get new device IDs, so place them on the layout again.
 
 The tapo-rest version is still available: tag [`v3.0.0`](https://github.com/sedbytes/signalrgb-tapo/tree/v3.0.0) and branch [`legacy/tapo-rest`](https://github.com/sedbytes/signalrgb-tapo/tree/legacy/tapo-rest). It works with tapo-rest **up to v0.4.7**: tapo-rest v0.5.0 replaced the `POST /login` password sessions with API keys, which v3 doesn't support.
 
