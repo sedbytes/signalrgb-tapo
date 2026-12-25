@@ -206,7 +206,7 @@ If the light feels slow to follow the screen: about 3 updates a second is the mo
 
 v4 no longer uses tapo-rest; you can stop it. In the panel, enter the lights' IPs and your Tapo app login once. The lights get new device IDs, so place them on the layout again.
 
-The tapo-rest version is still available: tag [`v3.0.0`](https://github.com/sedbytes/signalrgb-tapo/tree/v3.0.0) and branch [`legacy/tapo-rest`](https://github.com/sedbytes/signalrgb-tapo/tree/legacy/tapo-rest).
+The tapo-rest version is still available: tag [`v3.0.0`](https://github.com/sedbytes/signalrgb-tapo/tree/v3.0.0) and branch [`legacy/tapo-rest`](https://github.com/sedbytes/signalrgb-tapo/tree/legacy/tapo-rest). It works with tapo-rest **up to v0.4.7**: tapo-rest v0.5.0 replaced the `POST /login` password sessions with API keys, which v3 doesn't support.
 
 ---
 
