@@ -20,12 +20,27 @@ const AUTH = authFor(EMAIL, PASSWORD);
 const json = (obj) => ({ status: 200, body: Buffer.from(JSON.stringify(obj)), headers: { "content-type": "application/json" } });
 const empty = (status) => ({ status, body: Buffer.alloc(0), headers: {} });
 
-function fakeLight({ mode = "klap", model = "L900", nickname = "Desk Strip", mac = "AA-BB-CC-DD-EE-01", auth = AUTH } = {}) {
+function fakeLight({ mode = "klap", model = "L900", nickname = "Desk Strip", mac = "AA-BB-CC-DD-EE-01", auth = AUTH,
+		deviceType = "SMART.TAPOBULB" } = {}) {
 	const sessions = new Map();
 	const light = {
-		mode, auth, down: false, failedHandshake2: 0, requests: [], sets: [],
+		mode, auth, deviceType, down: false, failedHandshake2: 0, requests: [], sets: [], udpQueries: 0,
 		state: { device_on: true, brightness: 80, hue: 30, saturation: 100, color_temp: 0 },
 		reboot() { sessions.clear(); },
+	};
+	// Tapo's UDP discovery (port 20002): a 16-byte header and a JSON query in,
+	// a 16-byte header and the device's JSON out.
+	light.discoveryReply = (ip, query) => {
+		if (query.length < 17 || query[0] !== 2 || query.readUInt16BE(2) !== 1) return null;
+		let q = null;
+		try { q = JSON.parse(query.subarray(16).toString("utf8")); } catch { return null; }
+		if (!q || !q.params || typeof q.params.rsa_key !== "string") return null;
+		light.udpQueries++;
+		const result = { device_id: "id-" + mac, owner: "owner", device_type: light.deviceType, device_model: model + "(EU)", ip, mac,
+			is_support_iot_cloud: true, tpap_preferred: light.mode === "tpap", obd_src: "tplink", protocol_version: 1, factory_default: false,
+			mgt_encrypt_schm: { is_support_https: false, http_port: 80, encrypt_type: light.mode === "tpap" ? "TPAP" : "KLAP", lv: 2 } };
+		const header = Buffer.from([2, 0, 0, 1, 1, 0xab, 2, 0, 0x12, 0x34, 0x56, 0x78, 0x41, 0x9e, 0xcc, 0xaf]);
+		return Buffer.concat([header, Buffer.from(JSON.stringify({ result, error_code: 0 }))]);
 	};
 	light.handle = (path, headers, body) => {
 		light.requests.push(path);
@@ -149,6 +164,39 @@ function makeEnv(lights, engine = SIGNALRGB) {
 			return v === undefined ? null : v;
 		}
 	}
+	// Fake "@SignalRGB/udp", as measured on 2.5.86: write(data, address, port)
+	// sends an ArrayBuffer or number[] as bytes (a Uint8Array goes out as text);
+	// replies arrive as message({ address, port, buffer, data, timestamp }).
+	const udpSockets = [];
+	const udp = engine.noUdp ? undefined : {
+		createSocket() {
+			const sock = { handlers: {}, writes: [],
+				on(ev, cb) { this.handlers[ev] = cb; },
+				bind() { this.bound = true; },
+				write(data, address, port) {
+					let bytes;
+					if (data instanceof ArrayBuffer) bytes = Buffer.from(new Uint8Array(data));
+					else if (data instanceof Uint8Array) bytes = Buffer.from(String(data));
+					else if (Array.isArray(data)) bytes = Buffer.from(data);
+					else return 0;
+					this.writes.push({ address, port, bytes });
+					if (port !== 20002) return bytes.length;
+					const targets = address === "255.255.255.255" ? Object.entries(lights) : (lights[address] ? [[address, lights[address]]] : []);
+					for (const [ip, light] of targets) {
+						if (light.down || !light.discoveryReply) continue;
+						const reply = light.discoveryReply(ip, bytes);
+						if (!reply) continue;
+						setImmediate(() => this.handlers.message && this.handlers.message({ address: ip, port: 20002,
+							buffer: reply.buffer.slice(reply.byteOffset, reply.byteOffset + reply.length),
+							data: reply.toString("latin1"), timestamp: clock.now, utf16: "" }));
+					}
+					return bytes.length;
+				},
+			};
+			udpSockets.push(sock);
+			return sock;
+		},
+	};
 	const service = {
 		controllers,
 		log: (m) => logs.push(m),
@@ -160,15 +208,17 @@ function makeEnv(lights, engine = SIGNALRGB) {
 		getSetting: (g, k) => settings[g + "/" + k],
 		saveSetting: (g, k, v) => { settings[g + "/" + k] = v; },
 	};
-	return { clock, jar, settings, logs, controllers, announced, service, XHR, Date: { now: () => clock.now } };
+	return { clock, jar, settings, logs, controllers, announced, service, XHR, udp, udpSockets, Date: { now: () => clock.now } };
 }
 
 function load(env, device, controller) {
-	const code = src.replace(/^export /gm, "");
-	const fn = new Function("service", "device", "controller", "XMLHttpRequest", "Date", code +
+	const importLine = /^import udp from "@SignalRGB\/udp";$/m;
+	assert.match(src, importLine, "Tapo.js imports the udp module the way that works in SignalRGB");
+	const code = src.replace(importLine, "").replace(/^export /gm, "");
+	const fn = new Function("service", "device", "controller", "XMLHttpRequest", "Date", "udp", code +
 		"\nreturn { DiscoveryService, Initialize, Render, Shutdown, Version, rgbToHsv, parseIps," +
 		" setParam: (k, v) => { if (k === 'LightingMode') LightingMode = v; else if (k === 'forcedColor') forcedColor = v; else brightnessScale = v; } };");
-	return fn(env.service, device, controller, env.XHR, env.Date);
+	return fn(env.service, device, controller, env.XHR, env.Date, env.udp);
 }
 
 // Starts the discovery service and runs it until `until()` or ~60 s of fake time.
@@ -242,7 +292,7 @@ await test("service: logging in from the panel saves only the hash, then finds t
 	const env = makeEnv({ "10.0.0.5": a, "10.0.0.6": b });
 	const disc = await startService(env, {});
 	assert.match(statusLines(env), /Login: not set/);
-	assert.match(statusLines(env), /No lights yet/);
+	assert.match(statusLines(env), /No lights found yet/);
 	disc.setDevices(" 10.0.0.5, 10.0.0.6 ;10.0.0.5 junk 300.1.1.1");
 	assert.equal(env.settings["tapoDirect/ips"], "10.0.0.5,10.0.0.6");
 	const st = env.controllers.find((c) => c.obj.isStatus).obj;
@@ -312,6 +362,102 @@ await test("service: reuses a login the probe plugin saved, once", async () => {
 	Object.assign(env2.settings, env.settings);
 	await startService(env2, {});
 	assert.match(statusLines(env2), /Login: not set/, "Forget sticks");
+});
+
+// -- Scanning --------------------------------------------------------------------------
+
+await test("scan: finds every Tapo light with no IPs typed in, skips cameras, and adds each light once", async () => {
+	const strip = fakeLight({ mac: "AA-01" });
+	const bulb = fakeLight({ model: "L530", nickname: "Lamp", mac: "AA-02" });
+	const plug = fakeLight({ model: "P110", nickname: "Fan", mac: "AA-03", deviceType: "SMART.TAPOPLUG" });
+	const camera = fakeLight({ model: "C200", nickname: "Door", mac: "AA-04", deviceType: "SMART.IPCAMERA" });
+	const env = makeEnv({ "10.0.0.5": strip, "10.0.0.6": bulb, "10.0.0.7": plug, "10.0.0.8": camera });
+	const disc = await startService(env, { hash: AUTH.toString("hex") });
+	await runService(env, disc, () => env.announced.length === 3);
+	await runService(env, disc, null, 130_000);   // two more scans
+	assert.deepEqual(env.announced.map((o) => o.name).sort(), ["Tapo L530 – Lamp", "Tapo L900 – Desk Strip", "Tapo P110 – Fan"]);
+	assert.equal(devices(env).length, 3);
+	assert.equal(camera.requests.length, 0, "the camera is never contacted");
+	assert.ok(strip.udpQueries >= 6, "scans repeat: " + strip.udpQueries);
+	assert.match(statusLines(env), /Scan: found 3 Tapo lights \(10\.0\.0\.5, 10\.0\.0\.6, 10\.0\.0\.7\)\./);
+	assert.doesNotMatch(statusLines(env), /No lights found yet/);
+	assert.equal(strip.requests.filter((r) => r === "/app/handshake2").length, 1, "found again by later scans, not reconnected");
+	const sock = env.udpSockets[0];
+	assert.ok(sock.bound);
+	assert.deepEqual(sock.writes[0], { address: "255.255.255.255", port: 20002, bytes: sock.writes[0].bytes });
+	assert.equal(sock.writes[0].bytes.length, 42, "the raw 42-byte query, not text");
+});
+
+await test("scan: a light that gets a new IP is followed to it, keeping its device ID", async () => {
+	const strip = fakeLight({ mac: "AA-01" });
+	const lights = { "10.0.0.5": strip };
+	const env = makeEnv(lights);
+	const disc = await startService(env, { hash: AUTH.toString("hex") });
+	await runService(env, disc, () => env.announced.length === 1);
+	assert.equal(devices(env)[0].ip, "10.0.0.5");
+	delete lights["10.0.0.5"];
+	lights["10.0.0.9"] = strip;   // the router gave it a new address
+	await runService(env, disc, () => devices(env).length === 1 && devices(env)[0].ip === "10.0.0.9", 70_000);
+	await runService(env, disc, null, 5000);
+	assert.equal(devices(env).length, 1);
+	assert.equal(devices(env)[0].ip, "10.0.0.9");
+	assert.equal(devices(env)[0].id, "tapo/AA-01");
+	assert.doesNotMatch(statusLines(env), /10\.0\.0\.5/, "the old address is dropped");
+	assert.match(statusLines(env), /10\.0\.0\.9: L900 "Desk Strip" connected\./);
+});
+
+await test("scan: Scan looks again right away; typed IPs still work alongside scanning", async () => {
+	const strip = fakeLight({ mac: "AA-01" });
+	const lights = { "10.0.0.5": strip };
+	const env = makeEnv(lights);
+	const disc = await startService(env, { hash: AUTH.toString("hex") });
+	await runService(env, disc, () => env.announced.length === 1);
+	await runService(env, disc, null, 5000);
+	lights["10.0.0.6"] = fakeLight({ model: "L530", nickname: "Lamp", mac: "AA-02" });
+	disc.scanNow();
+	assert.match(statusLines(env), /Scan: looking for Tapo lights/);
+	await runService(env, disc, () => env.announced.length === 2, 5000);
+	assert.equal(env.announced.length, 2, "found within a few seconds, not at the next minute");
+	// A light the broadcast can't reach (another subnet): typed in.
+	const far = fakeLight({ model: "L510", nickname: "Hall", mac: "AA-03" });
+	far.discoveryReply = null;
+	lights["10.1.0.2"] = far;
+	disc.setDevices("10.1.0.2");
+	await runService(env, disc, () => env.announced.length === 5, 10_000);
+	assert.deepEqual(devices(env).map((d) => d.ip).sort(), ["10.0.0.5", "10.0.0.6", "10.1.0.2"]);
+});
+
+await test("scan: a scanned light that stops answering is dropped after 5 minutes; a typed one stays", async () => {
+	const strip = fakeLight({ mac: "AA-01" });
+	const typed = fakeLight({ model: "L530", nickname: "Lamp", mac: "AA-02" });
+	const env = makeEnv({ "10.0.0.5": strip, "10.0.0.6": typed });
+	const disc = await startService(env, { ips: "10.0.0.6" });   // no login: both wait for it
+	await runService(env, disc, () => /10\.0\.0\.5: found/.test(statusLines(env)) && /10\.0\.0\.6: found/.test(statusLines(env)));
+	strip.down = true;
+	typed.down = true;
+	await runService(env, disc, null, 6 * 60_000);
+	assert.doesNotMatch(statusLines(env), /10\.0\.0\.5/);
+	assert.match(statusLines(env), /10\.0\.0\.6/);
+	assert.match(statusLines(env), /Scan: no Tapo lights answered/);
+});
+
+await test("scan: a light on TPAP found by a scan gets the Third-Party Compatibility hint", async () => {
+	const env = makeEnv({ "10.0.0.5": fakeLight({ mode: "tpap" }) });
+	const disc = await startService(env, { hash: AUTH.toString("hex") });
+	await runService(env, disc, () => /uses TPAP/.test(statusLines(env)));
+	assert.match(statusLines(env), /10\.0\.0\.5: uses TPAP/);
+});
+
+await test("scan: without a UDP module the panel says so, and typed IPs work as before", async () => {
+	const env = makeEnv({ "10.0.0.5": fakeLight() }, { ...SIGNALRGB, noUdp: true });
+	const disc = await startService(env, { hash: AUTH.toString("hex") });
+	assert.match(statusLines(env), /Scan: not available in this SignalRGB version/);
+	assert.match(statusLines(env), /No lights yet\. Enter their IPs above/);
+	disc.scanNow();
+	disc.setDevices("10.0.0.5");
+	await runService(env, disc, () => env.announced.length === 1);
+	assert.equal(env.announced.length, 1);
+	assert.match(statusLines(env), /Scan: not available/, "kept after Apply");
 });
 
 // -- Device ----------------------------------------------------------------------------
@@ -507,7 +653,7 @@ await test("helpers: HSV conversion wraps hue 360 to 0; IP parsing drops junk an
 	assert.deepEqual(p.rgbToHsv(255, 0, 1), [0, 100, 100]);
 	assert.deepEqual(p.rgbToHsv(0, 0, 0), [0, 0, 0]);
 	assert.deepEqual(p.parseIps("1.2.3.4,1.2.3.4 256.1.1.1\n5.6.7.8;x"), ["1.2.3.4", "5.6.7.8"]);
-	assert.equal(p.Version(), "4.0.0");
+	assert.equal(p.Version(), "4.1.0");
 });
 
 console.log(`\n${passed} passed`);
