@@ -1,19 +1,42 @@
 Item {
 	anchors.fill: parent
 
+	// Layout: every card has `pad` on all sides inside (plus its 4 px accent
+	// bar on the left) and `gap` between cards.
+	readonly property int pad: 16
+	readonly property int gap: 10
+
+	// Saved settings, read from the plugin's status object. Reading a value
+	// straight off `discovery` gives a function stub, not the value.
+	function setting(key, fallback) {
+		var list = service.controllers;
+		if (list) {
+			for (var i = 0; i < list.length; i++) {
+				var o = list[i] ? list[i].obj : null;
+				if (o && o.isStatus === true) {
+					var v = o[key];
+					return (v === undefined || v === null || typeof v === "function") ? fallback : v;
+				}
+			}
+		}
+		return fallback;
+	}
+
 	Column {
 		width: 450
-		height: parent.height
-		spacing: 8
+		anchors.top: parent.top; anchors.bottom: parent.bottom
+		anchors.topMargin: 8; anchors.bottomMargin: pad
+		spacing: 0
 
-		// ── tapo-rest connection config ───────────────────────────────────
+		// ── Lights and login ──────────────────────────────────────────────
 		Item {
 			width: 450
-			height: 158
+			height: lightsCard.height + gap
 
 			Rectangle {
+				id: lightsCard
 				width: parent.width
-				height: parent.height - 10
+				height: lightsCol.height + 2 * pad
 				radius: 5
 				gradient: Gradient {
 					orientation: Gradient.Horizontal
@@ -24,16 +47,17 @@ Item {
 				}
 
 				Column {
-					x: 20
-					y: 12
-					width: parent.width - 34
+					id: lightsCol
+					x: 4 + pad
+					y: pad
+					width: parent.width - 4 - 2 * pad
 					spacing: 8
 
 					Row {
 						spacing: 6
 						Text { text: "⚡"; font.pixelSize: 13; color: "#00b4d8" }
 						Text {
-							text: "tapo-rest Connection"
+							text: "Tapo Lights (direct, KLAP)"
 							color: theme.primarytextcolor
 							font.family: "Poppins"; font.bold: true; font.pixelSize: 13
 						}
@@ -42,19 +66,34 @@ Item {
 					Row {
 						spacing: 8
 						Text {
-							text: "HOST"; color: "#666"; font.family: "Poppins"
+							text: "LIGHT IPS"; color: "#666"; font.family: "Poppins"
 							font.pixelSize: 10; font.letterSpacing: 1; width: 70; height: 28
 							verticalAlignment: Text.AlignVCenter
 						}
 						Rectangle {
-							width: 220; height: 28; radius: 4; color: "#252525"
-							border.color: hostField.activeFocus ? "#00b4d8" : "#383838"; border.width: 1
+							width: 252; height: 28; radius: 4; color: "#252525"
+							border.color: ipsField.activeFocus ? "#00b4d8" : "#383838"; border.width: 1
 							TextField {
-								id: hostField
+								id: ipsField
 								anchors.fill: parent; leftPadding: 10
-								text: discovery.host || "127.0.0.1"
+								text: String(setting("ipsText", ""))
+								// Empty once there is text: this style floats the placeholder above the field.
+								placeholderText: text.length > 0 ? "" : "192.168.1.50, 192.168.1.51"
 								color: theme.primarytextcolor
 								font.family: "Poppins"; font.pixelSize: 12; background: Item {}
+							}
+						}
+						Rectangle {
+							width: 66; height: 28; radius: 4
+							color: ipsMouse.containsMouse ? "#1a9abf" : "#0d7a9e"
+							Text {
+								anchors.centerIn: parent; text: "Apply"
+								color: "white"; font.family: "Poppins"; font.bold: true; font.pixelSize: 11
+							}
+							MouseArea {
+								id: ipsMouse; anchors.fill: parent
+								hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+								onClicked: discovery.setDevices(ipsField.text)
 							}
 						}
 					}
@@ -62,20 +101,20 @@ Item {
 					Row {
 						spacing: 8
 						Text {
-							text: "PORT"; color: "#666"; font.family: "Poppins"
+							text: "EMAIL"; color: "#666"; font.family: "Poppins"
 							font.pixelSize: 10; font.letterSpacing: 1; width: 70; height: 28
 							verticalAlignment: Text.AlignVCenter
 						}
 						Rectangle {
-							width: 90; height: 28; radius: 4; color: "#252525"
-							border.color: portField.activeFocus ? "#00b4d8" : "#383838"; border.width: 1
+							width: 326; height: 28; radius: 4; color: "#252525"
+							border.color: emailField.activeFocus ? "#00b4d8" : "#383838"; border.width: 1
 							TextField {
-								id: portField
+								id: emailField
 								anchors.fill: parent; leftPadding: 10
-								text: String(discovery.port || 8000)
+								// Empty once there is text: this style floats the placeholder above the field.
+								placeholderText: text.length > 0 ? "" : "Tapo app email"
 								color: theme.primarytextcolor
 								font.family: "Poppins"; font.pixelSize: 12; background: Item {}
-								validator: IntValidator { bottom: 1; top: 65535 }
 							}
 						}
 					}
@@ -93,23 +132,43 @@ Item {
 							TextField {
 								id: passwordField
 								anchors.fill: parent; leftPadding: 10
-								text: discovery.password || ""
+								// Empty once there is text: this style floats the placeholder above the field.
+								placeholderText: text.length > 0 ? "" : "Tapo app password"
 								echoMode: TextInput.Password
 								color: theme.primarytextcolor
 								font.family: "Poppins"; font.pixelSize: 12; background: Item {}
+								onAccepted: loginMouse.logIn()
 							}
 						}
 						Rectangle {
 							width: 66; height: 28; radius: 4
-							color: connMouse.containsMouse ? "#1a9abf" : "#0d7a9e"
+							color: loginMouse.containsMouse ? "#1a9abf" : "#0d7a9e"
 							Text {
-								anchors.centerIn: parent; text: "Apply"
+								anchors.centerIn: parent; text: "Log in"
 								color: "white"; font.family: "Poppins"; font.bold: true; font.pixelSize: 11
 							}
 							MouseArea {
-								id: connMouse; anchors.fill: parent
+								id: loginMouse; anchors.fill: parent
 								hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-								onClicked: discovery.setServerConfig(hostField.text, portField.text, passwordField.text)
+								function logIn() {
+									discovery.setLogin(emailField.text, passwordField.text);
+									passwordField.text = "";
+								}
+								onClicked: logIn()
+							}
+						}
+						Rectangle {
+							width: 72; height: 28; radius: 4
+							color: forgetMouse.containsMouse ? "#3a3a3a" : "#2a2a2a"
+							border.color: "#383838"; border.width: 1
+							Text {
+								anchors.centerIn: parent; text: "Forget"
+								color: theme.primarytextcolor; font.family: "Poppins"; font.pixelSize: 11
+							}
+							MouseArea {
+								id: forgetMouse; anchors.fill: parent
+								hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+								onClicked: discovery.forgetLogin()
 							}
 						}
 					}
@@ -120,11 +179,12 @@ Item {
 		// ── Render tuning ─────────────────────────────────────────────────
 		Item {
 			width: 450
-			height: 118
+			height: renderCard.height + gap
 
 			Rectangle {
+				id: renderCard
 				width: parent.width
-				height: parent.height - 10
+				height: renderCol.height + 2 * pad
 				radius: 5
 				gradient: Gradient {
 					orientation: Gradient.Horizontal
@@ -135,9 +195,10 @@ Item {
 				}
 
 				Column {
-					x: 20
-					y: 12
-					width: parent.width - 34
+					id: renderCol
+					x: 4 + pad
+					y: pad
+					width: parent.width - 4 - 2 * pad
 					spacing: 8
 
 					Row {
@@ -163,14 +224,14 @@ Item {
 							TextField {
 								id: frameSkipField
 								anchors.fill: parent; leftPadding: 10
-								text: String(discovery.frameSkip || 6)
+								text: String(setting("frameSkip", 6))
 								color: theme.primarytextcolor
 								font.family: "Poppins"; font.pixelSize: 12; background: Item {}
 								validator: IntValidator { bottom: 1; top: 30 }
 							}
 						}
 						Text {
-							text: "~" + Math.round(30 / Math.max(1, parseInt(frameSkipField.text || "6"))) + " fps"
+							text: "up to ~" + Math.round(30 / Math.max(1, parseInt(frameSkipField.text || "6"))) + "/s (light: ~3/s)"
 							color: "#7b5ea7"; font.family: "Poppins"; font.pixelSize: 11
 							height: 28; verticalAlignment: Text.AlignVCenter
 						}
@@ -189,7 +250,7 @@ Item {
 							TextField {
 								id: minDeltaField
 								anchors.fill: parent; leftPadding: 10
-								text: String(discovery.minDelta !== undefined ? discovery.minDelta : 3)
+								text: String(setting("minDelta", 3))
 								color: theme.primarytextcolor
 								font.family: "Poppins"; font.pixelSize: 12; background: Item {}
 								validator: IntValidator { bottom: 0; top: 100 }
@@ -200,7 +261,6 @@ Item {
 							color: "#555"; font.family: "Poppins"; font.pixelSize: 11
 							height: 28; verticalAlignment: Text.AlignVCenter
 						}
-						Item { width: 1; height: 1 } // spacer
 					}
 				}
 
@@ -208,7 +268,7 @@ Item {
 				Rectangle {
 					width: 66; height: 28; radius: 4
 					anchors.right: parent.right; anchors.bottom: parent.bottom
-					anchors.margins: 12
+					anchors.margins: pad   // lines up with the last row
 					color: renderMouse.containsMouse ? "#9370c4" : "#6a4f91"
 					Text {
 						anchors.centerIn: parent; text: "Apply"
@@ -230,7 +290,7 @@ Item {
 
 			Text {
 				id: sectionLabel
-				text: "DISCOVERED DEVICES"
+				text: "STATUS AND LIGHTS"
 				color: "#555"; font.family: "Poppins"; font.pixelSize: 10; font.letterSpacing: 1.5
 				anchors.verticalCenter: parent.verticalCenter; x: 2
 			}
@@ -246,7 +306,7 @@ Item {
 			id: controllerList
 			model: service.controllers
 			width: 450
-			height: parent.height - 158 - 118 - 30 - 24 // cards + header + spacing
+			height: parent.height - y   // the rest of the page
 			clip: true
 
 			ScrollBar.vertical: ScrollBar {
@@ -258,12 +318,36 @@ Item {
 
 			delegate: Item {
 				width: 450
-				height: 90
 				property var dev: model.modelData.obj
+				// A property a device doesn't have reads as a function stub (truthy),
+				// so compare with === true.
+				property bool isStatus: dev.isStatus === true
+				height: (isStatus ? statusCard.height : deviceCard.height) + gap
+
+				// The status lines (login and each IP).
+				Rectangle {
+					id: statusCard
+					visible: isStatus
+					width: parent.width
+					height: statusText.contentHeight + 2 * pad
+					radius: 5
+					color: "#1e1e1e"
+					Text {
+						id: statusText
+						x: 4 + pad; y: pad
+						width: parent.width - 4 - 2 * pad
+						wrapMode: Text.WordWrap
+						lineHeight: 1.2
+						text: isStatus ? (dev.lines || []).join("\n") : ""
+						color: "#aaa"; font.family: "Poppins"; font.pixelSize: 11
+					}
+				}
 
 				Rectangle {
+					id: deviceCard
+					visible: !isStatus
 					width: parent.width
-					height: parent.height - 10
+					height: deviceCol.height + 2 * pad
 					radius: 5
 					gradient: Gradient {
 						orientation: Gradient.Horizontal
@@ -273,35 +357,42 @@ Item {
 						GradientStop { position: 1.000; color: "#1e1e1e" }
 					}
 
-					Row {
-						x: 20; y: 14; spacing: 8
-						Text {
-							text: dev.name
-							color: theme.primarytextcolor
-							font.family: "Poppins"; font.bold: true; font.pixelSize: 15
-						}
-						Rectangle {
-							radius: 3; color: "#1a3a40"
-							width: typeLabel.width + 12; height: 18
-							anchors.verticalCenter: parent.verticalCenter
+					Column {
+						id: deviceCol
+						x: 4 + pad; y: pad
+						width: parent.width - 4 - 2 * pad
+						spacing: 6
+
+						Row {
+							spacing: 8
 							Text {
-								id: typeLabel
-								text: dev.deviceType.toUpperCase()
-								color: "#29b6a8"; font.family: "Poppins"; font.bold: true
-								font.pixelSize: 10; font.letterSpacing: 0.5; anchors.centerIn: parent
+								text: dev.name || ""
+								color: theme.primarytextcolor
+								font.family: "Poppins"; font.bold: true; font.pixelSize: 15
+							}
+							Rectangle {
+								radius: 3; color: "#1a3a40"
+								width: typeLabel.width + 12; height: 18
+								anchors.verticalCenter: parent.verticalCenter
+								Text {
+									id: typeLabel
+									text: (dev.deviceType || "").toUpperCase()
+									color: "#29b6a8"; font.family: "Poppins"; font.bold: true
+									font.pixelSize: 10; font.letterSpacing: 0.5; anchors.centerIn: parent
+								}
 							}
 						}
-					}
 
-					Column {
-						x: 20; y: 44; spacing: 2
-						Text { text: dev.ip + ":" + dev.port; color: "#888"; font.family: "Poppins"; font.pixelSize: 11 }
-						Text { text: "device: " + dev.deviceName; color: "#666"; font.family: "Poppins"; font.pixelSize: 11 }
+						Column {
+							spacing: 2
+							Text { text: dev.ip || ""; color: "#888"; font.family: "Poppins"; font.pixelSize: 11 }
+							Text { text: "direct over KLAP, no bridge"; color: "#666"; font.family: "Poppins"; font.pixelSize: 11 }
+						}
 					}
 
 					Rectangle {
 						width: 6; height: 6; radius: 3; color: "#29b6a8"; opacity: 0.6
-						anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 14
+						anchors.right: parent.right; anchors.top: parent.top; anchors.margins: pad
 					}
 				}
 			}
